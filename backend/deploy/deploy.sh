@@ -209,8 +209,8 @@ check() {  # url, expected code, [text that must be in the page]
 }
 check / 200 'dsh-api'
 check /maltipu/ 200 'lead-form'
-check /politika-konfidencialnosti/ 200 'ОГРНИП'
-check /soglasie/ 200 'ОГРНИП'
+check /politika-konfidencialnosti/ 200 'Оператор'
+check /soglasie/ 200 'владельцу сайта'
 check /maltipu/index.html 301
 check /admin/ 200 'admin.js'
 check /robots.txt 200 'Disallow: /admin/'
