@@ -32,7 +32,7 @@ RULES = [
     ("consent.json", "versions", "blocking", "Согласия на обработку ПД: оператор, почта для отзыва согласия", "/soglasie/"),
     ("delivery-service.json", "privacy", "blocking", "Политика конфиденциальности: оператор, почта, сроки, меры защиты",
      "/politika-konfidencialnosti/"),
-    ("site.json", "footer", "blocking", "Подвал каждой страницы: ФИО / наименование, ИНН, ОГРН(ИП)", None),
+    ("site.json", "footer", "blocking", "Подвал каждой страницы: копирайт", None),
     ("delivery-service.json", "contacts", "blocking", "Страница «Контакты»: адрес и как приехать", "/kontakty/"),
     ("site.json", "email", "contacts", "Почта для связи", None),
     ("site.json", "address", "contacts", "Адрес питомника", None),
