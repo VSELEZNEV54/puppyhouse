@@ -114,6 +114,9 @@ class Settings(BaseSettings):
     amocrm_token: str = ""
     amocrm_pipeline_id: int | None = None          # воронка; empty → the main one (ids: `python -m app notify-check`)
     amocrm_status_id: int | None = None            # этап of that pipeline; empty → its first stage
+    # Optional URL fields on the deal. The note always includes the available page links.
+    amocrm_page_field_id: int | None = None
+    amocrm_landing_field_id: int | None = None
     # true: a request lands in «Неразобранное» of the pipeline as a form request (the manager accepts or declines it);
     # DSH_AMOCRM_STATUS_ID is then not used
     amocrm_unsorted: bool = False
@@ -151,7 +154,8 @@ class Settings(BaseSettings):
     def _amocrm_token(cls, v):
         return str(v or "").strip().removeprefix("Bearer ").strip()  # pasted together with «Bearer »
 
-    @field_validator("amocrm_pipeline_id", "amocrm_status_id", "amocrm_responsible_user_id", mode="before")
+    @field_validator("amocrm_pipeline_id", "amocrm_status_id", "amocrm_responsible_user_id",
+                     "amocrm_page_field_id", "amocrm_landing_field_id", mode="before")
     @classmethod
     def _empty_id(cls, v):
         return None if isinstance(v, str) and not v.strip() else v  # «DSH_AMOCRM_STATUS_ID=» left empty

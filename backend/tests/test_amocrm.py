@@ -25,7 +25,7 @@ from app.api import public
 from app.config import Settings
 from app.models import Lead
 from app.services import notify
-from conftest import CONSENT_CURRENT
+from conftest import CONSENT_CURRENT, ORIGIN
 from test_notify import NAME, PHONE_E164, PHONE_FORM, make_due, outbox, post_lead
 
 UTC = dt.timezone.utc
@@ -194,7 +194,7 @@ def test_new_request_becomes_a_deal_with_the_contact_and_a_note(client, db, amo,
     assert lines[0].startswith(f"Заявка с сайта №{lead_id} · ")
     for line in (f"Имя: {NAME}", f"Телефон: {PHONE_FORM}", "Что нужно: Узнать цену", "Порода: Мальтипу",
                  "Окрас: Кремовый", "Вопрос: Сколько гуляет мальтипу?", "Куда написать: WhatsApp",
-                 "Пометка формы: Заявка: меню", "Заголовок окна: Узнать цену", "Страница: /maltipu/",
+                 "Пометка формы: Заявка: меню", "Заголовок окна: Узнать цену", f"Страница заявки: {ORIGIN}/maltipu/",
                  "Источник: yandex / organic", "UTM: campaign=osen", "Тест «Подбор породы»: Мальтипу, затем Той-пудель",
                  f"Заявка №{lead_id} в админке: https://admin.example/leads/{lead_id}"):
         assert line in lines, line
@@ -207,6 +207,71 @@ def test_new_request_becomes_a_deal_with_the_contact_and_a_note(client, db, amo,
     # sent once: a second run sends nothing
     assert notify.deliver_due(db, client=fake.client()) == {"sent": 0, "failed": 0, "retry": 0}
     assert len(fake.calls) == 3
+
+
+def test_deal_and_note_link_to_the_submission_and_landing_pages(client, db, amo):
+    amo.amocrm_page_field_id, amo.amocrm_landing_field_id = 101, 102
+    amo.admin_base_url = f"{ORIGIN}/admin/#/leads?lead={{id}}"
+    post_lead(client, kind="consult", page={"path": "/maltipu/?phone=hidden#form"},
+              landing="/shchenki-v-kazani/?utm_source=test", first_landing="/older-visit/")
+    fake = FakeAmo()
+    assert notify.deliver_due(db, client=fake.client())["sent"] == 1
+    deal = fake.of("POST leads/complex")[0].body[0]
+    assert deal["custom_fields_values"] == [
+        {"field_id": 101, "values": [{"value": ORIGIN + "/maltipu/"}]},
+        {"field_id": 102, "values": [{"value": ORIGIN + "/shchenki-v-kazani/"}]}]
+    assert fake.note().splitlines()[1:5] == [
+        "Что нужно: Консультация", "Порода: Мальтипу",
+        f"Страница заявки: {ORIGIN}/maltipu/", f"Страница входа: {ORIGIN}/shchenki-v-kazani/"]
+    assert "hidden" not in fake.note() and "older-visit" not in fake.note()
+
+
+def test_same_page_shown_once_but_both_fields_are_populated(client, db, amo):
+    amo.amocrm_page_field_id, amo.amocrm_landing_field_id = 101, 102
+    post_lead(client, landing="/maltipu/index.html#top")
+    fake = FakeAmo()
+    assert notify.deliver_due(db, client=fake.client())["sent"] == 1
+    fields = fake.of("POST leads/complex")[0].body[0]["custom_fields_values"]
+    assert [f["values"][0]["value"] for f in fields] == [ORIGIN + "/maltipu/"] * 2
+    assert fake.note().count(ORIGIN + "/maltipu/") == 1 and "Страница входа" not in fake.note()
+
+
+def test_missing_page_is_not_reported_as_the_homepage(client, db, amo):
+    amo.amocrm_page_field_id, amo.amocrm_landing_field_id = 101, 102
+    post_lead(client, page={}, landing="/")
+    fake = FakeAmo()
+    assert notify.deliver_due(db, client=fake.client())["sent"] == 1
+    assert fake.of("POST leads/complex")[0].body[0]["custom_fields_values"] == [
+        {"field_id": 102, "values": [{"value": ORIGIN + "/"}]}]
+    assert "Страница заявки" not in fake.note() and f"Страница входа: {ORIGIN}/" in fake.note()
+
+
+def test_page_links_cannot_change_the_site_or_pass_on_queries(amo):
+    assert notify._site_page(amo, "//other.example/puppy/?name=test#contact") == ORIGIN + "/puppy/"
+    assert notify._site_page(amo, "/a b/%20/") == ORIGIN + "/a%20b/%20/"
+    assert notify._site_page(amo, None) is None
+
+
+def test_invalid_custom_url_field_does_not_lose_the_request(client, db, amo):
+    amo.amocrm_page_field_id = 101
+    post_lead(client)
+    rejected = httpx.Response(400, json={"validation-errors": [{"errors": [
+        {"path": "custom_fields_values.0.field_id", "code": "NotSupportedChoice"}]}]})
+    fake = FakeAmo(fail={"POST leads/complex": [rejected]})
+    assert notify.deliver_due(db, client=fake.client())["sent"] == 1
+    tried, accepted = fake.of("POST leads/complex")
+    assert "custom_fields_values" in tried.body[0] and "custom_fields_values" not in accepted.body[0]
+    assert len(fake.deals) == 1 and f"Страница заявки: {ORIGIN}/maltipu/" in fake.note()
+
+
+def test_contact_validation_is_not_retried_as_a_page_error(client, db, amo):
+    amo.amocrm_page_field_id = 101
+    post_lead(client)
+    rejected = httpx.Response(400, json={"validation-errors": [{"errors": [
+        {"path": "_embedded.contacts.0.custom_fields_values.0", "code": "InvalidType"}]}]})
+    fake = FakeAmo(fail={"POST leads/complex": [rejected]})
+    assert notify.deliver_due(db, client=fake.client())["failed"] == 1
+    assert len(fake.of("POST leads/complex")) == 1
 
 
 def test_without_pipeline_and_stage_amocrm_defaults_are_used_and_the_responsible_user_is_set(client, db, amo):
@@ -248,6 +313,37 @@ def test_an_existing_contact_is_reused_only_with_the_same_number(client, db, amo
 
 
 # ---------------------------------------------------------------- repeat requests
+def test_repeat_updates_links_on_the_same_deal_and_keeps_the_old_note(client, db, amo):
+    amo.amocrm_page_field_id, amo.amocrm_landing_field_id = 101, 102
+    post_lead(client, landing="/")
+    fake = FakeAmo()
+    assert notify.deliver_due(db, client=fake.client())["sent"] == 1
+    post_lead(client, page={"path": "/maltipu/cena/"}, landing="/maltipu/")
+    assert notify.deliver_due(db, client=fake.client())["sent"] == 1
+    assert len(fake.deals) == 1 and len(fake.of("POST notes")) == 2
+    assert f"Страница заявки: {ORIGIN}/maltipu/\n" in fake.note(0)
+    assert f"Страница заявки: {ORIGIN}/maltipu/cena/\n" in fake.note(1)
+    assert fake.of("PATCH leads/5001")[0].body["custom_fields_values"] == [
+        {"field_id": 101, "values": [{"value": ORIGIN + "/maltipu/cena/"}]},
+        {"field_id": 102, "values": [{"value": ORIGIN + "/maltipu/"}]}]
+
+
+def test_delayed_repeat_does_not_overwrite_newer_links_or_duplicate_its_note(client, db, amo):
+    amo.amocrm_page_field_id = 101
+    fake = FakeAmo(fail={"PATCH leads/5001": [httpx.Response(503)]})
+    post_lead(client)
+    assert notify.deliver_due(db, client=fake.client())["sent"] == 1
+    post_lead(client, page={"path": "/earlier/"})
+    assert notify.deliver_due(db, client=fake.client())["retry"] == 1
+    post_lead(client, page={"path": "/latest/"})
+    assert notify.deliver_due(db, client=fake.client())["sent"] == 1
+    make_due(db)
+    assert notify.deliver_due(db, client=fake.client())["sent"] == 1
+    assert len(fake.of("POST notes")) == 3
+    assert [p.body["custom_fields_values"][0]["values"][0]["value"] for p in fake.of("PATCH leads/5001")] == [
+        ORIGIN + "/earlier/", ORIGIN + "/latest/"]
+
+
 def test_repeat_request_is_a_note_in_the_deal_of_the_first_request(client, db, amo):
     first, _ = post_lead(client, kind="price")
     fake = FakeAmo()

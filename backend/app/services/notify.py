@@ -27,7 +27,7 @@ import zoneinfo
 from email.message import EmailMessage
 from email.utils import formataddr, make_msgid
 from types import SimpleNamespace
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 import httpx
 from sqlalchemy import func, or_, select, update
@@ -36,7 +36,7 @@ from sqlalchemy.orm import Session
 from ..config import Settings, get_settings
 from ..enums import CHANNEL_LABELS, LEAD_KIND_LABELS, Channel, LeadKind
 from ..models import Lead, Outbox, Review, SiteEvent, Visit, Visitor
-from . import catalog, consent
+from . import catalog, consent, sanitize
 from . import phone as phones
 from .security import sign
 
@@ -47,6 +47,10 @@ UTC = dt.timezone.utc
 
 class Permanent(Exception):
     """A failure that a retry will not fix (bad chat id, bot blocked, address rejected)."""
+
+
+class _AmoInvalidFields(Permanent):
+    """amoCRM explicitly rejected a deal's custom fields before saving it."""
 
 
 class RetryAfter(Exception):
@@ -295,14 +299,38 @@ def amocrm_deal_name(lead: Lead) -> str:
     return f"Заявка с сайта №{lead.id}: {lead.breed.name if lead.breed else 'порода не выбрана'} — {kind}"
 
 
+def _site_url(s: Settings) -> str:
+    """Use the production domain when the admin panel shares it, otherwise use the public site."""
+    host = urlsplit(s.admin_base_url).hostname
+    if host not in s.own_hosts:
+        host = s.own_hosts[0] if s.own_hosts else None
+    return f"https://{host}" if host else ""
+
+
+def _site_page(s: Settings, path: str | None) -> str | None:
+    """Only link to our site. Drop query strings and fragments, including on older records."""
+    site = _site_url(s)
+    page = sanitize.path(path, s.site_base_paths)
+    if not site or not page:
+        return None
+    return site + "/" + quote(page.lstrip("/"), safe="/%")
+
+
+def _amo_page_fields(s: Settings, lead: Lead) -> list[dict]:
+    fields = [(s.amocrm_page_field_id, lead.page_path), (s.amocrm_landing_field_id, lead.landing_path)]
+    return [{"field_id": key, "values": [{"value": url}]} for key, path in fields
+            if key and (url := _site_page(s, path))]
+
+
 def amocrm_note(lead: Lead, event: str, s: Settings) -> str:
     """The note in the deal: plain text, one line per item the request has (empty ones are left out)."""
     details = lead.details or {}
     cat = catalog.load()
     head = (f"Повторная заявка с сайта №{lead.id} (первая — №{lead.parent_id})" if event == "lead.repeat"
             and lead.parent_id else f"Заявка с сайта №{lead.id}")
-    lines = [f"{head} · {_local(lead.created_at, s):%d.%m.%Y %H:%M}", f"Имя: {lead.name}",
-             f"Телефон: {phones.display(lead.phone)}"]
+    lines = [f"{head} · {_local(lead.created_at, s):%d.%m.%Y %H:%M}"]
+    page = _site_page(s, lead.page_path)
+    landing = _site_page(s, lead.landing_path)
     kind = LEAD_KIND_LABELS.get(LeadKind(lead.kind), lead.kind)
     breed = lead.breed.name if lead.breed else (f"не распознана: {lead.breed_input}" if lead.breed_input
                                                 else "не выбрана")
@@ -317,13 +345,15 @@ def amocrm_note(lead: Lead, event: str, s: Settings) -> str:
         ("Что нужно", kind + (f" ({details['kind_raw']})" if details.get("kind_raw") else "")),
         ("Порода", breed),
         ("Щенок", lead.puppy_name or lead.puppy_slug),
+        ("Страница заявки", page),
+        ("Страница входа", landing if landing != page else None),
+        ("Имя", lead.name),
+        ("Телефон", phones.display(lead.phone)),
         ("Окрас", colour),
         ("Вопрос", details.get("question")),
         ("Куда написать", CHANNEL_LABELS.get(Channel(lead.channel), lead.channel)),
         ("Пометка формы", lead.note),
         ("Заголовок окна", lead.form_title),
-        ("Страница", lead.page_path),
-        ("Вошёл на сайт", lead.landing_path if lead.landing_path != lead.page_path else None),
         ("Источник", " / ".join(x for x in (lead.source, lead.medium) if x)),
         ("UTM", ", ".join(f"{k}={v}" for k, v in utm.items() if v)),
         ("Тест «Подбор породы»", ", затем ".join(quiz_names)),
@@ -431,10 +461,13 @@ def _amo(s: Settings, client: httpx.Client, method: str, path: str, **kw) -> htt
         raise RuntimeError(f"amoCRM {path}: {type(e).__name__}: {_LONG_DIGITS.sub('***', str(e))}") from e
     if r.status_code < 300:
         return r
-    desc = _scrub(_LONG_DIGITS.sub("***", _amo_problem(r)), s)[:200]  # mask before cutting
+    problem = _amo_problem(r)
+    desc = _scrub(_LONG_DIGITS.sub("***", problem), s)[:200]  # mask before cutting
     if r.status_code == 429:
         wait = r.headers.get("Retry-After", "")
         raise RetryAfter(min(int(wait), 3600) if wait.isdigit() and int(wait) > 0 else 60)
+    if r.status_code == 400 and re.search(r"(?:^|; )(?:\d+\.)?custom_fields_values\b", problem):
+        raise _AmoInvalidFields(f"amoCRM 400 {path}: {desc}")
     if r.status_code in (400, 401, 402, 403, 404):
         raise Permanent(f"amoCRM {r.status_code} {path}: {desc}")
     raise RuntimeError(f"amoCRM {r.status_code} {path}: {desc}")
@@ -462,14 +495,6 @@ def _amo_contact(s: Settings, client: httpx.Client, phone: str | None) -> int | 
     return None
 
 
-def _site_url(s: Settings) -> str:
-    """https://дом-щенков.рф (in punycode): the host of the admin links, else the first own host."""
-    parts = urlsplit(s.admin_base_url)
-    if parts.scheme and parts.netloc:
-        return f"{parts.scheme}://{parts.netloc}"
-    return f"https://{s.own_hosts[0]}" if s.own_hosts else ""
-
-
 def _amo_deal(s: Settings, name: str, tags: list[str], contact: dict, form: dict) -> dict:
     """A deal of leads/complex: pipeline, stage and responsible user only when they are set (amoCRM's defaults).
     With DSH_AMOCRM_UNSORTED the deal goes to «Неразобранное» of the pipeline: leads/complex makes it a form request
@@ -492,7 +517,25 @@ def _amo_form(s: Settings, lead: Lead) -> dict:
     what the consent names)."""
     kind = LEAD_KIND_LABELS.get(LeadKind(lead.kind), lead.kind)
     return {"form_id": f"site-{lead.kind}", "form_name": (lead.form_title or kind)[:100],
-            "form_page": _site_url(s) + (lead.page_path or "/"), "form_sent_at": int(lead.created_at.timestamp())}
+            "form_page": _site_page(s, lead.page_path) or _site_url(s) + "/",
+            "form_sent_at": int(lead.created_at.timestamp())}
+
+
+def _amo_write_deal(s: Settings, client: httpx.Client, lead: Lead, body: dict,
+                    deal_id: int | None = None) -> httpx.Response:
+    """Include the pages in the existing create/update request. A removed URL field must not block a deal."""
+    def write(payload: dict) -> httpx.Response:
+        if deal_id is None:
+            return _amo(s, client, "POST", "leads/complex", json=[payload])
+        return _amo(s, client, "PATCH", f"leads/{int(deal_id)}", json=payload)
+
+    pages = _amo_page_fields(s, lead)
+    if pages:
+        try:
+            return write({**body, "custom_fields_values": pages})
+        except _AmoInvalidFields:
+            log.warning("amoCRM rejected the URL fields for request %s, keeping the links in the note", lead.id)
+    return write(body)
 
 
 def _amo_new_deal(s: Settings, client: httpx.Client, lead: Lead, contact_id: int | None) -> tuple[int, int | None]:
@@ -501,8 +544,8 @@ def _amo_new_deal(s: Settings, client: httpx.Client, lead: Lead, contact_id: int
         "first_name": lead.name,
         "custom_fields_values": [{"field_code": "PHONE", "values": [{"value": lead.phone, "enum_code": "MOB"}]}]}
     tags = [*s.amocrm_tags, lead.breed.name if lead.breed else "", LEAD_KIND_LABELS.get(LeadKind(lead.kind), lead.kind)]
-    r = _amo(s, client, "POST", "leads/complex",
-             json=[_amo_deal(s, amocrm_deal_name(lead), tags, contact, _amo_form(s, lead))])
+    payload = _amo_deal(s, amocrm_deal_name(lead), tags, contact, _amo_form(s, lead))
+    r = _amo_write_deal(s, client, lead, payload)
     made = r.json()[0]
     return int(made["id"]), made.get("contact_id") or contact_id
 
@@ -533,8 +576,11 @@ def _repeats_word(n: int) -> str:
 
 
 def _amo_mark_repeats(s: Settings, client: httpx.Client, db: Session, lead: Lead, deal: int) -> None:
-    """The deal's name shows how many repeat requests the person's card has, like the admin list: «… · +2
-    повторных». Best effort: a deal amoCRM no longer has or will not rename does not fail the delivery."""
+    """Update the repeat count and the latest pages together. A rejected update still leaves the note."""
+    # A delayed retry still gets its own note, but must not replace the pages of a newer request.
+    if db.scalar(select(Lead.id).where(Lead.parent_id == lead.parent_id, Lead.id > lead.id,
+                                       Lead.details["amocrm"]["lead_id"].astext == str(deal)).limit(1)):
+        return
     current = _amo_get(s, client, "leads", deal)
     if current is None:
         return
@@ -542,9 +588,9 @@ def _amo_mark_repeats(s: Settings, client: httpx.Client, db: Session, lead: Lead
                                                                  Lead.id <= lead.id)) or 0
     name = str(current.get("name") or "")
     new = f"{_REPEATS.sub('', name)} · +{n} {_repeats_word(n)}"[:255]
-    if n and new != name:
+    if n and (new != name or _amo_page_fields(s, lead)):
         try:
-            _amo(s, client, "PATCH", f"leads/{int(deal)}", json={"name": new})
+            _amo_write_deal(s, client, lead, {"name": new}, deal)
         except Permanent as e:
             log.warning("amoCRM: the deal %s was not renamed: %s", deal, e)
 
